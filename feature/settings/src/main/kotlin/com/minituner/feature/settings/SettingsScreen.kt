@@ -200,7 +200,7 @@ fun SettingsScreen(
             onCheckedChange = { viewModel.setAudibleFeedbackEnabled(it) }
         )
         Text(
-            text = "Uses Android system media/sonification volume.",
+            text = "Uses Android media (music) volume regardless of ringer mode.",
             color = MutedSilver,
             fontSize = 13.sp,
             modifier = Modifier.padding(vertical = 4.dp)

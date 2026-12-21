@@ -23,6 +23,11 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
+data class AnnouncementEvent(
+    val id: Long,
+    val text: String
+)
+
 data class TunerUiState(
     val reading: TuningReading = TuningReading.noSignal(),
     val settings: TunerSettings = TunerSettings(),
@@ -49,7 +54,9 @@ class TunerViewModel(
 
     private val _mode = MutableStateFlow<TunerMode>(TunerMode.ChromaticAuto)
     private val _announcementText = MutableStateFlow("")
+    private val _announcementEvent = MutableStateFlow<AnnouncementEvent?>(null)
     private val _permissionGranted = MutableStateFlow(false)
+    private var nextAnnouncementId = 0L
 
     private val announcer = ScreenReaderAnnouncer()
     private val autoAdvanceController = AutoAdvanceController()
@@ -116,6 +123,8 @@ class TunerViewModel(
         if (announced != null) {
             lastForcedTargetAnnouncement = false
             _announcementText.value = announced
+            nextAnnouncementId++
+            _announcementEvent.value = AnnouncementEvent(nextAnnouncementId, announced)
         }
 
         // Resolve display text (never display frequency in Hz)
@@ -174,6 +183,7 @@ class TunerViewModel(
     )
 
     val announcementText: StateFlow<String> = _announcementText.asStateFlow()
+    val announcementEvent: StateFlow<AnnouncementEvent?> = _announcementEvent.asStateFlow()
 
     init {
         // Restore last selected preset ONLY (never restore an individually locked note)

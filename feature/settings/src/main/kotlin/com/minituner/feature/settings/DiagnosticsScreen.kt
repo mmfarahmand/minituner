@@ -28,11 +28,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -56,6 +55,7 @@ fun DiagnosticsScreen(
     modifier: Modifier = Modifier
 ) {
     val diagnostics by viewModel.diagnostics.collectAsStateWithLifecycle()
+    val view = LocalView.current
     var testAnnouncementCount by remember { mutableIntStateOf(0) }
     var testAnnouncementText by remember { mutableStateOf("") }
 
@@ -154,8 +154,11 @@ fun DiagnosticsScreen(
         Button(
             onClick = {
                 testAnnouncementCount++
-                testAnnouncementText =
+                val msg =
                     "Minituner screen reader test $testAnnouncementCount. Microphone active: ${diagnostics.isCapturing}."
+                testAnnouncementText = msg
+                @Suppress("DEPRECATION")
+                view.announceForAccessibility(msg)
             },
             colors = ButtonDefaults.buttonColors(
                 containerColor = HighContrastWhite,
@@ -170,10 +173,7 @@ fun DiagnosticsScreen(
             Spacer(Modifier.height(8.dp))
             Text(
                 text = testAnnouncementText,
-                color = MutedSilver,
-                modifier = Modifier.semantics {
-                    liveRegion = LiveRegionMode.Polite
-                }
+                color = MutedSilver
             )
         }
 

@@ -40,6 +40,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -50,12 +51,11 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.rotate
-import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -87,7 +87,16 @@ fun TunerScreen(
     modifier: Modifier = Modifier
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
-    val announcement by viewModel.announcementText.collectAsStateWithLifecycle()
+    val announcementEvent by viewModel.announcementEvent.collectAsStateWithLifecycle()
+    val view = LocalView.current
+
+    LaunchedEffect(announcementEvent?.id) {
+        val event = announcementEvent ?: return@LaunchedEffect
+        if (state.settings.screenReaderAnnouncementsEnabled && event.text.isNotEmpty()) {
+            @Suppress("DEPRECATION")
+            view.announceForAccessibility(event.text)
+        }
+    }
 
     var showNotePicker by remember { mutableStateOf(false) }
     var showPresetPicker by remember { mutableStateOf(false) }
@@ -126,18 +135,6 @@ fun TunerScreen(
                     tint = HighContrastWhite
                 )
             }
-        }
-
-        // Hidden polite live region for automatic rate-limited announcements
-        if (state.settings.screenReaderAnnouncementsEnabled && announcement.isNotEmpty()) {
-            Box(
-                modifier = Modifier
-                    .height(1.dp)
-                    .semantics {
-                        liveRegion = LiveRegionMode.Polite
-                        contentDescription = announcement
-                    }
-            )
         }
 
         Spacer(modifier = Modifier.height(8.dp))
