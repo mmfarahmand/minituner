@@ -9,8 +9,8 @@ import kotlin.math.pow
  * or accessibility announcements.
  *
  * Implements:
- * - Rolling median filter (size 5)
- * - Temporal octave anchoring using ratios {1, 1/2, 2, 1/3, 3} with onset reset
+ * - Rolling median filter (configurable size 3..5, default 5)
+ * - Temporal harmonic/octave anchoring with automatic breakaway for sustained intervals
  * - Adaptive smoothing in logarithmic frequency space (log2 Hz)
  * - Settling detection (4 consecutive valid measurements agreeing within 12 cents)
  * - Genuine note-change detection
@@ -21,8 +21,12 @@ class PitchStabilizer(
     private val settlingToleranceCents: Double = DEFAULT_SETTLING_TOLERANCE_CENTS,
     private val noteChangeThresholdCents: Double = DEFAULT_NOTE_CHANGE_THRESHOLD_CENTS,
     private val minFrequencyHz: Double = 20.0,
-    private val maxFrequencyHz: Double = 2000.0
+    private val maxFrequencyHz: Double = 5000.0
 ) {
+    init {
+        require(medianWindowSize in 1..9) { "Median window size must be in 1..9" }
+    }
+
     data class Result(
         val frequencyHz: Double,
         val isValid: Boolean,
@@ -41,6 +45,10 @@ class PitchStabilizer(
     private var settlingCount = 0
     private var lastSettlingRefLogFreq: Double? = null
 
+    // Tracks consecutive unanchored readings agreeing with a new harmonic/octave pitch
+    private var pendingBreakawayLogFreq: Double? = null
+    private var pendingBreakawayCount = 0
+
     /**
      * Pushes a valid raw frequency candidate and returns the stabilized result.
      * Set [isOnset] to true when the signal exhibits a strong new attack (e.g., >= 7 dB).
@@ -50,7 +58,7 @@ class PitchStabilizer(
             return Result(0.0, isValid = false, isSettled = false, noteChanged = false)
         }
 
-        // On a strong new note onset, allow breaking free of the previous octave anchor
+        // On a strong new note onset, allow breaking free of the previous anchor
         if (isOnset && anchorFrequencyHz != null) {
             val onsetDiffCents = abs(centsBetween(rawFrequencyHz, anchorFrequencyHz!!))
             if (onsetDiffCents > noteChangeThresholdCents) {
@@ -58,10 +66,10 @@ class PitchStabilizer(
             }
         }
 
-        // Temporal octave anchoring against previous stable frequency
+        // Temporal octave/harmonic anchoring with sustained-interval breakaway
         val anchoredFreq = applyOctaveAnchor(rawFrequencyHz)
 
-        // Rolling median filter of size 5 to eliminate isolated outliers
+        // Rolling median filter to eliminate isolated outliers
         medianBuffer[medianWriteIndex] = anchoredFreq
         medianWriteIndex = (medianWriteIndex + 1) % medianWindowSize
         if (medianCount < medianWindowSize) medianCount++
@@ -77,7 +85,6 @@ class PitchStabilizer(
         } else {
             val diffCents = abs((medianLog - prevSmoothed) * 1200.0)
             if (diffCents >= NOTE_CHANGE_RESET_CENTS) {
-                // Genuine jump to another note: follow immediately and reset settling
                 settlingCount = 0
                 lastSettlingRefLogFreq = medianLog
                 noteChanged = true
@@ -97,7 +104,7 @@ class PitchStabilizer(
         smoothedLogFreq = newSmoothedLog
         val stabilizedFreq = 2.0.pow(newSmoothedLog)
 
-        // Update settling counter: 4 consecutive valid measurements within 12 cents
+        // Update settling counter: N consecutive valid measurements within tolerance
         val refLog = lastSettlingRefLogFreq
         if (refLog == null) {
             lastSettlingRefLogFreq = newSmoothedLog
@@ -132,13 +139,16 @@ class PitchStabilizer(
 
     /**
      * Evaluates equivalent octave/harmonic candidates {1, 1/2, 2, 1/3, 3} against
-     * the previous stable anchor to correct isolated octave flips without blocking
-     * genuine musical note changes.
+     * the previous stable anchor to correct isolated flips. If the new raw pitch
+     * stays consistent for [BREAKAWAY_CONFIRMATION_COUNT] consecutive readings,
+     * releases the anchor so genuine octave/twelfth jumps are never trapped.
      */
     private fun applyOctaveAnchor(rawFrequencyHz: Double): Double {
         val anchor = anchorFrequencyHz ?: return rawFrequencyHz
         val directDiff = abs(centsBetween(rawFrequencyHz, anchor))
         if (directDiff <= OCTAVE_ANCHOR_BYPASS_CENTS) {
+            pendingBreakawayLogFreq = null
+            pendingBreakawayCount = 0
             return rawFrequencyHz
         }
 
@@ -153,6 +163,28 @@ class PitchStabilizer(
                 bestCandidate = candidate
             }
         }
+
+        if (bestCandidate != rawFrequencyHz) {
+            val rawLog = log2(rawFrequencyHz)
+            val prevPending = pendingBreakawayLogFreq
+            if (prevPending != null && abs((rawLog - prevPending) * 1200.0) <= settlingToleranceCents) {
+                pendingBreakawayCount++
+            } else {
+                pendingBreakawayLogFreq = rawLog
+                pendingBreakawayCount = 1
+            }
+
+            if (pendingBreakawayCount >= BREAKAWAY_CONFIRMATION_COUNT) {
+                anchorFrequencyHz = null
+                pendingBreakawayLogFreq = null
+                pendingBreakawayCount = 0
+                return rawFrequencyHz
+            }
+        } else {
+            pendingBreakawayLogFreq = null
+            pendingBreakawayCount = 0
+        }
+
         return bestCandidate
     }
 
@@ -160,7 +192,6 @@ class PitchStabilizer(
         for (i in 0 until medianCount) {
             sortBuffer[i] = medianBuffer[i]
         }
-        // Simple insertion sort on <= 5 elements (zero allocation)
         for (i in 1 until medianCount) {
             val key = sortBuffer[i]
             var j = i - 1
@@ -187,6 +218,8 @@ class PitchStabilizer(
         lastSettledFrequencyHz = null
         settlingCount = 0
         lastSettlingRefLogFreq = null
+        pendingBreakawayLogFreq = null
+        pendingBreakawayCount = 0
     }
 
     private fun centsBetween(freqA: Double, freqB: Double): Double {
@@ -201,6 +234,7 @@ class PitchStabilizer(
         private const val NOTE_CHANGE_RESET_CENTS = 35.0
         private const val OCTAVE_ANCHOR_BYPASS_CENTS = 450.0
         private const val OCTAVE_CORRECT_TOLERANCE_CENTS = 80.0
+        private const val BREAKAWAY_CONFIRMATION_COUNT = 3
         private val OCTAVE_RATIOS = doubleArrayOf(1.0, 0.5, 2.0, 1.0 / 3.0, 3.0)
     }
 }

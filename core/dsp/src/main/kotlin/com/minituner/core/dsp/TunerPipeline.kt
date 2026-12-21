@@ -1,6 +1,7 @@
 package com.minituner.core.dsp
 
 import com.minituner.core.dsp.model.NotePreset
+import com.minituner.core.dsp.model.PitchCandidate
 import com.minituner.core.dsp.model.TunerMode
 import com.minituner.core.dsp.model.TunerSettings
 import com.minituner.core.dsp.model.TuningReading
@@ -9,22 +10,26 @@ import com.minituner.core.dsp.mpm.SignalGate
 import com.minituner.core.dsp.preprocess.DcOffsetRemover
 import com.minituner.core.dsp.preprocess.Decimator
 import com.minituner.core.dsp.preprocess.FloatRingBuffer
+import kotlin.math.abs
 import kotlin.math.ceil
 
 /**
- * End-to-end pure-Kotlin DSP pipeline:
- * input samples -> DC removal -> anti-alias + 4x decimation -> signal gate ->
- * MPM detector (with full-rate refinement for high notes) -> pitch stabilizer ->
- * chromatic/preset/locked note resolver.
+ * Pure-Kotlin dual-band MPM pipeline covering 20 Hz..5,000 Hz:
+ * - Full-rate MPM (120..5,000 Hz) avoids anti-alias roll-off for high pitched instruments.
+ * - 4x-decimated MPM (20..1,000 Hz) keeps low-frequency 7-period analysis lightweight.
  *
- * Pre-allocates all working buffers at construction time to avoid audio-thread GC churn.
+ * Pre-allocates all buffers at construction time to avoid audio-thread allocations.
  */
 class TunerPipeline(
     val inputSampleRateHz: Double,
     val decimationFactor: Int = 4,
     minFrequencyHz: Double = McLeodPitchDetector.DEFAULT_MIN_FREQUENCY_HZ,
     maxFrequencyHz: Double = McLeodPitchDetector.DEFAULT_MAX_FREQUENCY_HZ,
-    private val minConsecutiveValid: Int = 2
+    private val minConsecutiveValid: Int = 2,
+    private val peakSelectionThreshold: Double = McLeodPitchDetector.DEFAULT_PEAK_THRESHOLD,
+    private val smallCutoff: Double = McLeodPitchDetector.DEFAULT_SMALL_CUTOFF,
+    private val fullRateWindowSize: Int = DEFAULT_FULL_RATE_WINDOW,
+    private val hopSizeSamples: Int = DEFAULT_HOP_SIZE
 ) {
     private val dcRemover = DcOffsetRemover(inputSampleRateHz)
     private val decimator = Decimator(inputSampleRateHz, decimationFactor)
@@ -34,37 +39,52 @@ class TunerPipeline(
         McLeodPitchDetector.PERIODS_PER_WINDOW * decimator.outputSampleRateHz / minFrequencyHz
     ).toInt()
 
-    // Full-rate window kept for high-frequency lag refinement (~1024..2048 samples)
-    private val fullRateRefineWindowSize: Int = (inputSampleRateHz * 0.04).toInt().coerceIn(512, 2048)
+    private val lowBandMaxHz = LOW_BAND_MAX_FREQUENCY_HZ.coerceAtMost(maxFrequencyHz)
+    private val highBandMinHz = HIGH_BAND_MIN_FREQUENCY_HZ.coerceAtLeast(minFrequencyHz)
 
-    private val detector = McLeodPitchDetector(
+    private val lowBandDetector = McLeodPitchDetector(
         sampleRateHz = decimator.outputSampleRateHz,
         minFrequencyHz = minFrequencyHz,
-        maxFrequencyHz = maxFrequencyHz,
+        maxFrequencyHz = lowBandMaxHz,
+        peakSelectionThreshold = peakSelectionThreshold,
+        smallCutoff = smallCutoff,
         maxWindowSize = decimatedWindowSize,
         fullSampleRateHz = inputSampleRateHz
     )
+
+    private val highBandDetector = McLeodPitchDetector(
+        sampleRateHz = inputSampleRateHz,
+        minFrequencyHz = highBandMinHz,
+        maxFrequencyHz = maxFrequencyHz,
+        peakSelectionThreshold = peakSelectionThreshold,
+        smallCutoff = smallCutoff,
+        maxWindowSize = fullRateWindowSize,
+        fullSampleRateHz = inputSampleRateHz
+    )
+
     private val stabilizer = PitchStabilizer(
         minFrequencyHz = minFrequencyHz,
         maxFrequencyHz = maxFrequencyHz
     )
 
     private val decimatedRing = FloatRingBuffer(decimatedWindowSize)
-    private val fullRateRing = FloatRingBuffer(fullRateRefineWindowSize)
+    private val fullRateRing = FloatRingBuffer(fullRateWindowSize)
 
     // Pre-allocated scratch arrays
     private val dcBuffer = FloatArray(MAX_BLOCK_SIZE)
     private val decimatedScratch = FloatArray(MAX_BLOCK_SIZE / decimationFactor + 4)
-    private val analysisWindow = FloatArray(decimatedWindowSize)
-    private val fullRateWindow = FloatArray(fullRateRefineWindowSize)
+    private val decimatedWindow = FloatArray(decimatedWindowSize)
+    private val fullRateWindow = FloatArray(fullRateWindowSize)
+
+    private val onsetRmsWindowSize: Int = (inputSampleRateHz * 0.05).toInt().coerceIn(256, fullRateWindowSize)
 
     private var consecutiveValidCount = 0
+    private var consecutiveInvalidCount = 0
     private var samplesSinceLastHop = 0
-    private val hopSizeDecimated: Int = (decimator.outputSampleRateHz * 0.035).toInt().coerceAtLeast(128)
 
     /**
      * Feeds a block of mono normalized float samples into the pipeline.
-     * Returns a new [TuningReading] when an analysis hop executes, or null when
+     * Returns a new [TuningReading] when an analysis hop executes, or null while
      * accumulating samples between hops.
      */
     fun processSamples(
@@ -89,9 +109,9 @@ class TunerPipeline(
 
             val decCount = decimator.processBlock(dcBuffer, chunk, decimatedScratch)
             decimatedRing.pushAll(decimatedScratch, decCount)
-            samplesSinceLastHop += decCount
+            samplesSinceLastHop += chunk
 
-            if (samplesSinceLastHop >= hopSizeDecimated && decimatedRing.size >= MIN_READY_SAMPLES) {
+            if (samplesSinceLastHop >= hopSizeSamples && fullRateRing.size >= MIN_FULL_RATE_READY) {
                 samplesSinceLastHop = 0
                 latestReading = analyzeCurrentWindow(mode, activePreset, settings, timestampMs)
             }
@@ -101,40 +121,98 @@ class TunerPipeline(
         return latestReading
     }
 
+    /**
+     * Detects the raw MPM candidate across both frequency bands without stabilization.
+     */
+    private fun detectRawCandidate(rmsDbfs: Double): PitchCandidate {
+        val fullAvailable = fullRateRing.size.coerceAtMost(fullRateWindowSize)
+        val highCandidate = if (fullAvailable >= MIN_FULL_RATE_READY) {
+            fullRateRing.copyLatestInto(fullRateWindow, fullAvailable)
+            highBandDetector.detect(
+                samples = fullRateWindow,
+                windowSize = fullAvailable,
+                rmsDbfs = rmsDbfs
+            )
+        } else {
+            PitchCandidate.invalid(rmsDbfs)
+        }
+
+        val decAvailable = decimatedRing.size.coerceAtMost(decimatedWindowSize)
+        val lowCandidate = if (decAvailable >= MIN_DECIMATED_READY) {
+            decimatedRing.copyLatestInto(decimatedWindow, decAvailable)
+            lowBandDetector.detect(
+                samples = decimatedWindow,
+                windowSize = decAvailable,
+                rmsDbfs = rmsDbfs,
+                fullRateSamples = if (fullAvailable >= MIN_FULL_RATE_READY) fullRateWindow else null,
+                fullRateLength = if (fullAvailable >= MIN_FULL_RATE_READY) fullAvailable else 0
+            )
+        } else {
+            PitchCandidate.invalid(rmsDbfs)
+        }
+
+        return selectBestCandidate(lowCandidate, highCandidate, rmsDbfs)
+    }
+
+    private fun selectBestCandidate(
+        lowCandidate: PitchCandidate,
+        highCandidate: PitchCandidate,
+        rmsDbfs: Double
+    ): PitchCandidate {
+        val lowOk = lowCandidate.isValid && lowCandidate.clarity >= signalGate.minClarity
+        val highOk = highCandidate.isValid && highCandidate.clarity >= signalGate.minClarity
+
+        if (!lowOk && !highOk) return PitchCandidate.invalid(rmsDbfs)
+        if (lowOk && !highOk) return lowCandidate
+        if (highOk && !lowOk) return highCandidate
+
+        // Both bands returned valid candidates:
+        // If they agree on the same frequency, prefer the full-rate estimate for better precision.
+        val ratio = highCandidate.frequencyHz / lowCandidate.frequencyHz
+        if (abs(ratio - 1.0) < 0.04) {
+            return highCandidate
+        }
+
+        // If high band locked onto a harmonic (2x, 3x, etc.) of a strong low fundamental, prefer low band.
+        val nearestHarmonic = Math.round(ratio).toDouble().coerceAtLeast(2.0)
+        if (abs(ratio - nearestHarmonic) < 0.06 && lowCandidate.clarity >= highCandidate.clarity - 0.08) {
+            return lowCandidate
+        }
+
+        return if (highCandidate.clarity >= lowCandidate.clarity) highCandidate else lowCandidate
+    }
+
     private fun analyzeCurrentWindow(
         mode: TunerMode,
         activePreset: NotePreset?,
         settings: TunerSettings,
         timestampMs: Long
     ): TuningReading {
-        val available = decimatedRing.size.coerceAtMost(decimatedWindowSize)
-        decimatedRing.copyLatestInto(analysisWindow, available)
-
-        val rmsDbfs = signalGate.computeRmsDbfs(analysisWindow, available)
+        val rmsLength = fullRateRing.size.coerceAtMost(onsetRmsWindowSize)
+        fullRateRing.copyLatestInto(fullRateWindow, rmsLength)
+        val rmsDbfs = signalGate.computeRmsDbfs(fullRateWindow, rmsLength)
         val isOnset = signalGate.isOnset(rmsDbfs)
+
         if (!signalGate.checkLevel(rmsDbfs)) {
             consecutiveValidCount = 0
-            stabilizer.reset()
+            consecutiveInvalidCount++
+            if (consecutiveInvalidCount >= INVALID_RESET_THRESHOLD) {
+                stabilizer.reset()
+            }
             return TuningReading.noSignal(timestampMs)
         }
 
-        val fullAvailable = fullRateRing.size.coerceAtMost(fullRateRefineWindowSize)
-        val hasFullRate = fullAvailable >= 256 && fullRateRing.copyLatestInto(fullRateWindow, fullAvailable)
-
-        val candidate = detector.detect(
-            samples = analysisWindow,
-            windowSize = available,
-            rmsDbfs = rmsDbfs,
-            fullRateSamples = if (hasFullRate) fullRateWindow else null,
-            fullRateLength = if (hasFullRate) fullAvailable else 0
-        )
-
+        val candidate = detectRawCandidate(rmsDbfs)
         if (!candidate.isValid || candidate.clarity < signalGate.minClarity) {
             consecutiveValidCount = 0
-            stabilizer.reset()
+            consecutiveInvalidCount++
+            if (consecutiveInvalidCount >= INVALID_RESET_THRESHOLD) {
+                stabilizer.reset()
+            }
             return TuningReading.noSignal(timestampMs)
         }
 
+        consecutiveInvalidCount = 0
         consecutiveValidCount++
         if (consecutiveValidCount < minConsecutiveValid) {
             return TuningReading.noSignal(timestampMs)
@@ -159,17 +237,12 @@ class TunerPipeline(
         )
     }
 
-    /**
-     * Resets stabilizer only (used after feedback playback or screen-reader speech tails).
-     */
     fun resetStabilizer() {
         consecutiveValidCount = 0
+        consecutiveInvalidCount = 0
         stabilizer.reset()
     }
 
-    /**
-     * Clears all internal buffers, filters, and stabilization state.
-     */
     fun reset() {
         dcRemover.reset()
         decimator.reset()
@@ -178,15 +251,22 @@ class TunerPipeline(
         fullRateRing.clear()
         dcBuffer.fill(0f)
         decimatedScratch.fill(0f)
-        analysisWindow.fill(0f)
+        decimatedWindow.fill(0f)
         fullRateWindow.fill(0f)
         consecutiveValidCount = 0
+        consecutiveInvalidCount = 0
         samplesSinceLastHop = 0
         stabilizer.reset()
     }
 
     companion object {
+        const val DEFAULT_FULL_RATE_WINDOW = 2048
+        const val DEFAULT_HOP_SIZE = 1024
+        private const val LOW_BAND_MAX_FREQUENCY_HZ = 1000.0
+        private const val HIGH_BAND_MIN_FREQUENCY_HZ = 120.0
         private const val MAX_BLOCK_SIZE = 4096
-        private const val MIN_READY_SAMPLES = 512
+        private const val MIN_FULL_RATE_READY = 512
+        private const val MIN_DECIMATED_READY = 512
+        private const val INVALID_RESET_THRESHOLD = 2
     }
 }

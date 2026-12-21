@@ -24,9 +24,9 @@ object NoteCalculator {
         "C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"
     )
 
-    // MIDI range covering approximately 20 Hz (E0 ≈ 20.6 Hz, MIDI 16) to 2,000 Hz (B6 ≈ 1975.5 Hz, MIDI 95)
+    // MIDI range covering approximately 20 Hz (E0 ≈ 20.6 Hz, MIDI 16) to 5,000 Hz (E8 ≈ 5,274 Hz, MIDI 112)
     const val MIN_SUPPORTED_MIDI = 16
-    const val MAX_SUPPORTED_MIDI = 96
+    const val MAX_SUPPORTED_MIDI = 112
 
     /**
      * Converts frequency in Hz to continuous MIDI note number using [referenceFrequencyHz] for A4.

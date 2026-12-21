@@ -172,3 +172,28 @@ class FloatRingBuffer(val capacity: Int) {
         filled = 0
     }
 }
+
+/**
+ * Lightweight signal quality helpers that do not modify harmonic content.
+ */
+object SignalMetrics {
+    /**
+     * Returns the fraction of samples in [0, length) whose magnitude meets or exceeds [threshold].
+     */
+    fun computeClippedFraction(
+        samples: FloatArray,
+        length: Int = samples.size,
+        threshold: Float = 0.999f
+    ): Double {
+        val count = length.coerceAtMost(samples.size)
+        if (count <= 0) return 0.0
+        var clipped = 0
+        for (i in 0 until count) {
+            val v = samples[i]
+            if (v >= threshold || v <= -threshold) {
+                clipped++
+            }
+        }
+        return clipped.toDouble() / count
+    }
+}

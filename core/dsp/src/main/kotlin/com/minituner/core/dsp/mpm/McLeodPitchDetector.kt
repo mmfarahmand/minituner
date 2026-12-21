@@ -1,13 +1,16 @@
 package com.minituner.core.dsp.mpm
 
 import com.minituner.core.dsp.model.PitchCandidate
+import kotlin.math.PI
 import kotlin.math.ceil
+import kotlin.math.cos
 import kotlin.math.floor
 
 /**
  * Pure-Kotlin implementation of the McLeod Pitch Method (MPM) using the
  * Normalized Square Difference Function (NSDF) with positive-going zero-crossing
- * key maxima selection and parabolic sub-sample interpolation.
+ * key maxima selection, canonical small-cutoff filtering, and parabolic
+ * sub-sample interpolation.
  *
  * Zero Android dependencies. Zero per-frame heap allocations after construction.
  */
@@ -16,21 +19,27 @@ class McLeodPitchDetector(
     val minFrequencyHz: Double = DEFAULT_MIN_FREQUENCY_HZ,
     val maxFrequencyHz: Double = DEFAULT_MAX_FREQUENCY_HZ,
     val peakSelectionThreshold: Double = DEFAULT_PEAK_THRESHOLD,
+    val smallCutoff: Double = DEFAULT_SMALL_CUTOFF,
     val clarityThreshold: Double = SignalGate.DEFAULT_MIN_CLARITY,
     val maxWindowSize: Int = ceil(PERIODS_PER_WINDOW * sampleRateHz / minFrequencyHz).toInt(),
-    val fullSampleRateHz: Double = sampleRateHz
+    val fullSampleRateHz: Double = sampleRateHz,
+    val applyHannWindow: Boolean = false
 ) {
     init {
-        require(sampleRateHz > 0.0) { "Sample rate must be positive" }
+        require(sampleRateHz > 0.0 && sampleRateHz.isFinite()) { "Sample rate must be finite and positive" }
         require(minFrequencyHz > 0.0 && maxFrequencyHz > minFrequencyHz) {
             "Invalid frequency range"
         }
         require(peakSelectionThreshold in 0.1..1.0) {
             "Peak selection threshold must be in [0.1, 1.0]"
         }
+        require(smallCutoff in 0.0..1.0) {
+            "Small cutoff must be in [0.0, 1.0]"
+        }
         require(clarityThreshold in 0.0..1.0) {
             "Clarity threshold must be in [0.0, 1.0]"
         }
+        require(maxWindowSize >= 16) { "Window size must be >= 16" }
     }
 
     private val minLag: Int = (floor(sampleRateHz / maxFrequencyHz).toInt() - 2).coerceAtLeast(2)
@@ -38,18 +47,22 @@ class McLeodPitchDetector(
         .coerceAtMost((maxWindowSize / 2).coerceAtLeast(minLag + 1))
 
     // Pre-allocated scratch buffers (zero allocations during detect())
+    private val workingSamples = FloatArray(maxWindowSize)
+    private val prefixSq = DoubleArray(maxWindowSize + 1)
     private val nsdf = DoubleArray(maxLag + 4)
     private val keyMaxLags = IntArray(maxLag / 2 + 2)
     private val keyMaxValues = DoubleArray(maxLag / 2 + 2)
     private val refineNsdf = DoubleArray(REFINE_RADIUS * 2 + 5)
+
+    private var cachedHannLength = 0
+    private val hannBuffer = FloatArray(maxWindowSize)
 
     /**
      * Runs MPM on the first [windowSize] samples of [samples].
      *
      * When [fullRateSamples] is provided with [fullRateLength] > 0 and the coarse
      * decimated estimate exceeds [FULL_RATE_REFINE_THRESHOLD_HZ], performs a narrow
-     * full-rate NSDF refinement (same MPM algorithm + parabolic interpolation) so
-     * high-frequency accuracy remains well below 1 cent.
+     * full-rate NSDF refinement using the same MPM math and parabolic interpolation.
      */
     fun detect(
         samples: FloatArray,
@@ -64,38 +77,50 @@ class McLeodPitchDetector(
             return PitchCandidate.invalid(rmsDbfs)
         }
 
-        // Compute total energy for incremental m(tau)
-        var totalEnergy = 0.0
-        for (i in 0 until effectiveWindow) {
-            val s = samples[i].toDouble()
-            totalEnergy += s * s
+        val input: FloatArray = if (applyHannWindow) {
+            applyHannInto(samples, effectiveWindow)
+            workingSamples
+        } else {
+            samples
         }
-        if (totalEnergy <= 1e-12) {
+
+        // Exact cumulative squared energy so m(tau) stays drift-free for every lag
+        prefixSq[0] = 0.0
+        for (i in 0 until effectiveWindow) {
+            val s = input[i].toDouble()
+            val sq = if (s.isFinite()) s * s else 0.0
+            prefixSq[i + 1] = prefixSq[i] + sq
+        }
+        val totalEnergy = prefixSq[effectiveWindow]
+        if (!totalEnergy.isFinite() || totalEnergy <= MIN_ENERGY) {
             return PitchCandidate.invalid(rmsDbfs)
         }
 
         // Compute NSDF(tau) = 2 * r(tau) / m(tau)
         nsdf[0] = 1.0
-        var m = 2.0 * totalEnergy
         for (tau in 1..effectiveMaxLag) {
             val limit = effectiveWindow - tau
-            // Exact incremental update: drop x[tau - 1]^2 and x[effectiveWindow - tau]^2
-            val leftOut = samples[tau - 1].toDouble()
-            val rightOut = samples[effectiveWindow - tau].toDouble()
-            m -= (leftOut * leftOut + rightOut * rightOut)
-            if (m <= 1e-12) {
+            val leftEnergy = prefixSq[limit]
+            val rightEnergy = totalEnergy - prefixSq[tau]
+            val m = leftEnergy + rightEnergy
+            if (!m.isFinite() || m <= MIN_ENERGY) {
                 nsdf[tau] = 0.0
                 continue
             }
 
             var r = 0.0
             for (n in 0 until limit) {
-                r += samples[n].toDouble() * samples[n + tau].toDouble()
+                val a = input[n].toDouble()
+                val b = input[n + tau].toDouble()
+                if (a.isFinite() && b.isFinite()) {
+                    r += a * b
+                }
             }
-            nsdf[tau] = (2.0 * r / m).coerceIn(-1.0, 1.0)
+            val value = 2.0 * r / m
+            nsdf[tau] = if (value.isFinite()) value.coerceIn(-1.0, 1.0) else 0.0
         }
 
-        // Find key maxima between positive-going and negative-going zero crossings
+        // Collect key maxima between zero crossings, discarding lobes below smallCutoff
         var keyCount = 0
         var globalMaxValue = 0.0
         var passedInitialZero = false
@@ -126,40 +151,44 @@ class McLeodPitchDetector(
             } else if (inPositiveLobe) {
                 if (currentMaxValue > 0.0 && keyCount < keyMaxLags.size) {
                     val peakVal = parabolicPeakValue(nsdf, currentMaxLag, effectiveMaxLag)
-                    keyMaxLags[keyCount] = currentMaxLag
-                    keyMaxValues[keyCount] = peakVal
-                    if (peakVal > globalMaxValue) {
-                        globalMaxValue = peakVal
+                    if (peakVal >= smallCutoff) {
+                        keyMaxLags[keyCount] = currentMaxLag
+                        keyMaxValues[keyCount] = peakVal
+                        if (peakVal > globalMaxValue) {
+                            globalMaxValue = peakVal
+                        }
+                        keyCount++
                     }
-                    keyCount++
                 }
                 inPositiveLobe = false
                 currentMaxValue = Double.NEGATIVE_INFINITY
             }
         }
 
-        // Handle a positive lobe ending at the boundary
+        // Handle a positive lobe ending before the boundary
         if (inPositiveLobe && currentMaxValue > 0.0 && currentMaxLag < effectiveMaxLag && keyCount < keyMaxLags.size) {
             val peakVal = parabolicPeakValue(nsdf, currentMaxLag, effectiveMaxLag)
-            keyMaxLags[keyCount] = currentMaxLag
-            keyMaxValues[keyCount] = peakVal
-            if (peakVal > globalMaxValue) {
-                globalMaxValue = peakVal
+            if (peakVal >= smallCutoff) {
+                keyMaxLags[keyCount] = currentMaxLag
+                keyMaxValues[keyCount] = peakVal
+                if (peakVal > globalMaxValue) {
+                    globalMaxValue = peakVal
+                }
+                keyCount++
             }
-            keyCount++
         }
 
-        if (keyCount == 0 || globalMaxValue < clarityThreshold) {
+        if (keyCount == 0 || !globalMaxValue.isFinite() || globalMaxValue < clarityThreshold) {
             return PitchCandidate(
                 frequencyHz = 0.0,
                 clarity = globalMaxValue.coerceIn(0.0, 1.0),
-                peakValue = globalMaxValue,
+                peakValue = globalMaxValue.coerceIn(0.0, 1.0),
                 rmsDbfs = rmsDbfs,
                 isValid = false
             )
         }
 
-        // Select the FIRST key maximum >= threshold * globalMaxValue
+        // Select the FIRST key maximum >= peakSelectionThreshold * globalMaxValue
         val cutoff = peakSelectionThreshold * globalMaxValue
         var selectedLag = keyMaxLags[0]
         var selectedValue = keyMaxValues[0]
@@ -172,14 +201,14 @@ class McLeodPitchDetector(
         }
 
         val refinedPeriod = parabolicInterpolateLag(nsdf, selectedLag, effectiveMaxLag)
-        if (refinedPeriod <= 0.0) {
+        if (!refinedPeriod.isFinite() || refinedPeriod <= 0.0) {
             return PitchCandidate.invalid(rmsDbfs)
         }
 
         var frequencyHz = sampleRateHz / refinedPeriod
         var clarity = selectedValue.coerceIn(0.0, 1.0)
 
-        // Optional full-rate NSDF refinement for high frequencies (still pure MPM)
+        // Optional narrow full-rate NSDF refinement for callers using decimated coarse estimates
         if (
             fullRateSamples != null &&
             fullRateLength > 0 &&
@@ -197,20 +226,30 @@ class McLeodPitchDetector(
             }
         }
 
-        val inRange = frequencyHz in (minFrequencyHz * 0.98)..(maxFrequencyHz * 1.02)
+        val inRange = frequencyHz.isFinite() &&
+            frequencyHz in (minFrequencyHz * 0.98)..(maxFrequencyHz * 1.02)
         return PitchCandidate(
-            frequencyHz = frequencyHz,
+            frequencyHz = if (frequencyHz.isFinite()) frequencyHz else 0.0,
             clarity = clarity,
-            peakValue = selectedValue,
+            peakValue = selectedValue.coerceIn(0.0, 1.0),
             rmsDbfs = rmsDbfs,
             isValid = inRange && clarity >= clarityThreshold
         )
     }
 
-    /**
-     * Narrows lag estimation around [coarseFrequencyHz] using full-rate samples
-     * with the same MPM NSDF formula and parabolic interpolation.
-     */
+    private fun applyHannInto(samples: FloatArray, length: Int) {
+        if (cachedHannLength != length) {
+            val denom = (length - 1).coerceAtLeast(1).toDouble()
+            for (i in 0 until length) {
+                hannBuffer[i] = (0.5 * (1.0 - cos(2.0 * PI * i / denom))).toFloat()
+            }
+            cachedHannLength = length
+        }
+        for (i in 0 until length) {
+            workingSamples[i] = samples[i] * hannBuffer[i]
+        }
+    }
+
     private fun refineAtFullRate(
         samples: FloatArray,
         length: Int,
@@ -236,7 +275,7 @@ class McLeodPitchDetector(
                 r += a * b
                 m += a * a + b * b
             }
-            val valTau = if (m > 1e-12) (2.0 * r / m).coerceIn(-1.0, 1.0) else 0.0
+            val valTau = if (m > MIN_ENERGY) (2.0 * r / m).coerceIn(-1.0, 1.0) else 0.0
             refineNsdf[i] = valTau
             if (valTau > bestVal) {
                 bestVal = valTau
@@ -244,16 +283,21 @@ class McLeodPitchDetector(
             }
         }
 
-        if (bestIdx <= 0 || bestIdx >= count - 1 || bestVal < clarityThreshold) {
+        if (bestIdx <= 0 || bestIdx >= count - 1) {
+            return null
+        }
+
+        val peakVal = parabolicPeakValue(refineNsdf, bestIdx, count - 1)
+        if (peakVal < clarityThreshold) {
             return null
         }
 
         val localOffset = parabolicInterpolateLag(refineNsdf, bestIdx, count - 1)
         val refinedLag = startLag + localOffset
-        if (refinedLag <= 0.0) return null
+        if (!refinedLag.isFinite() || refinedLag <= 0.0) return null
 
         val refinedFreq = fullSampleRateHz / refinedLag
-        return refinedFreq to bestVal.coerceIn(0.0, 1.0)
+        return if (refinedFreq.isFinite()) refinedFreq to peakVal.coerceIn(0.0, 1.0) else null
     }
 
     /**
@@ -267,14 +311,16 @@ class McLeodPitchDetector(
         val yCenter = values[peakIndex]
         val yRight = values[peakIndex + 1]
         val denominator = yLeft - 2.0 * yCenter + yRight
-        if (kotlin.math.abs(denominator) < 1e-12) return yCenter
-        val delta = (0.5 * (yLeft - yRight) / denominator).coerceIn(-1.0, 1.0)
-        return (yCenter - 0.25 * (yLeft - yRight) * delta).coerceIn(-1.0, 1.0)
+        // Only interpolate concave-down local maxima
+        if (!denominator.isFinite() || denominator >= -1e-12) return yCenter
+        val delta = (0.5 * (yLeft - yRight) / denominator).coerceIn(-0.5, 0.5)
+        val peak = yCenter - 0.25 * (yLeft - yRight) * delta
+        return if (peak.isFinite()) peak.coerceIn(-1.0, 1.0) else yCenter
     }
 
     /**
      * Parabolic interpolation around peak index [peakIndex] in [values].
-     * Returns the fractional index offset corresponding to the vertex of the parabola.
+     * Returns the fractional index offset clamped to [-0.5, +0.5].
      */
     private fun parabolicInterpolateLag(values: DoubleArray, peakIndex: Int, maxIndex: Int): Double {
         if (peakIndex <= 0 || peakIndex >= maxIndex) return peakIndex.toDouble()
@@ -282,17 +328,20 @@ class McLeodPitchDetector(
         val yCenter = values[peakIndex]
         val yRight = values[peakIndex + 1]
         val denominator = yLeft - 2.0 * yCenter + yRight
-        if (kotlin.math.abs(denominator) < 1e-12) return peakIndex.toDouble()
-        val delta = 0.5 * (yLeft - yRight) / denominator
-        return peakIndex + delta.coerceIn(-1.0, 1.0)
+        // Only interpolate concave-down local maxima
+        if (!denominator.isFinite() || denominator >= -1e-12) return peakIndex.toDouble()
+        val delta = (0.5 * (yLeft - yRight) / denominator).coerceIn(-0.5, 0.5)
+        return peakIndex + delta
     }
 
     companion object {
         const val DEFAULT_MIN_FREQUENCY_HZ = 20.0
-        const val DEFAULT_MAX_FREQUENCY_HZ = 2000.0
-        const val DEFAULT_PEAK_THRESHOLD = 0.90
+        const val DEFAULT_MAX_FREQUENCY_HZ = 5000.0
+        const val DEFAULT_PEAK_THRESHOLD = 0.93
+        const val DEFAULT_SMALL_CUTOFF = 0.50
         const val PERIODS_PER_WINDOW = 7.0
         const val FULL_RATE_REFINE_THRESHOLD_HZ = 250.0
         private const val REFINE_RADIUS = 8
+        private const val MIN_ENERGY = 1e-12
     }
 }
