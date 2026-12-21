@@ -34,11 +34,11 @@ class McLeodPitchDetector(
     }
 
     private val minLag: Int = (floor(sampleRateHz / maxFrequencyHz).toInt() - 2).coerceAtLeast(2)
-    private val maxLag: Int = ceil(sampleRateHz / minFrequencyHz).toInt()
+    private val maxLag: Int = (ceil(sampleRateHz / minFrequencyHz).toInt() + 4)
         .coerceAtMost((maxWindowSize / 2).coerceAtLeast(minLag + 1))
 
     // Pre-allocated scratch buffers (zero allocations during detect())
-    private val nsdf = DoubleArray(maxLag + 2)
+    private val nsdf = DoubleArray(maxLag + 4)
     private val keyMaxLags = IntArray(maxLag / 2 + 2)
     private val keyMaxValues = DoubleArray(maxLag / 2 + 2)
     private val refineNsdf = DoubleArray(REFINE_RADIUS * 2 + 5)
