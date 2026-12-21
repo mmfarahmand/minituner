@@ -1,0 +1,1 @@
+# Keep kotlinx serialization models
