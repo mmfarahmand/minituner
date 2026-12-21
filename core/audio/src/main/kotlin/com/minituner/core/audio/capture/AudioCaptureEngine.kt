@@ -385,8 +385,8 @@ class AudioCaptureEngine(
         if (nativeRate != null && nativeRate > 0) {
             rates.add(nativeRate)
         }
-        if (48_000 !in rates) rates.add(48_000)
         if (44_100 !in rates) rates.add(44_100)
+        if (48_000 !in rates) rates.add(48_000)
         return rates
     }
 
