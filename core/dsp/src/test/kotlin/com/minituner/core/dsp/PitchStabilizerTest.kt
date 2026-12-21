@@ -55,8 +55,14 @@ class PitchStabilizerTest {
     fun noteChange_resetsSettlingAndFollowsNewPitch() {
         val stabilizer = PitchStabilizer()
         repeat(4) { stabilizer.process(440.0) }
-        // Feed genuine note change to 330 Hz (E4)
+        // Feed genuine note change to 330 Hz (E4):
+        // median-of-5 flips on the 3rd sample (settlingCount = 1) and settles on the 6th (settlingCount = 4).
         repeat(3) { stabilizer.process(330.0) }
+        val mid = stabilizer.process(330.0)
+        assertEquals(330.0, mid.frequencyHz, 2.0)
+        assertFalse(mid.isSettled)
+
+        stabilizer.process(330.0)
         val settled = stabilizer.process(330.0)
         assertEquals(330.0, settled.frequencyHz, 2.0)
         assertTrue(settled.isSettled)

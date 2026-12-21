@@ -125,10 +125,11 @@ class McLeodPitchDetector(
                 }
             } else if (inPositiveLobe) {
                 if (currentMaxValue > 0.0 && keyCount < keyMaxLags.size) {
+                    val peakVal = parabolicPeakValue(nsdf, currentMaxLag, effectiveMaxLag)
                     keyMaxLags[keyCount] = currentMaxLag
-                    keyMaxValues[keyCount] = currentMaxValue
-                    if (currentMaxValue > globalMaxValue) {
-                        globalMaxValue = currentMaxValue
+                    keyMaxValues[keyCount] = peakVal
+                    if (peakVal > globalMaxValue) {
+                        globalMaxValue = peakVal
                     }
                     keyCount++
                 }
@@ -139,10 +140,11 @@ class McLeodPitchDetector(
 
         // Handle a positive lobe ending at the boundary
         if (inPositiveLobe && currentMaxValue > 0.0 && currentMaxLag < effectiveMaxLag && keyCount < keyMaxLags.size) {
+            val peakVal = parabolicPeakValue(nsdf, currentMaxLag, effectiveMaxLag)
             keyMaxLags[keyCount] = currentMaxLag
-            keyMaxValues[keyCount] = currentMaxValue
-            if (currentMaxValue > globalMaxValue) {
-                globalMaxValue = currentMaxValue
+            keyMaxValues[keyCount] = peakVal
+            if (peakVal > globalMaxValue) {
+                globalMaxValue = peakVal
             }
             keyCount++
         }
@@ -195,7 +197,7 @@ class McLeodPitchDetector(
             }
         }
 
-        val inRange = frequencyHz in minFrequencyHz..maxFrequencyHz
+        val inRange = frequencyHz in (minFrequencyHz * 0.98)..(maxFrequencyHz * 1.02)
         return PitchCandidate(
             frequencyHz = frequencyHz,
             clarity = clarity,
@@ -252,6 +254,22 @@ class McLeodPitchDetector(
 
         val refinedFreq = fullSampleRateHz / refinedLag
         return refinedFreq to bestVal.coerceIn(0.0, 1.0)
+    }
+
+    /**
+     * Estimates the continuous peak height at the parabolic vertex around [peakIndex].
+     * Prevents short-period high frequencies whose true peak falls between integer lags
+     * from scoring artificially lower than integer-aligned subharmonic peaks.
+     */
+    private fun parabolicPeakValue(values: DoubleArray, peakIndex: Int, maxIndex: Int): Double {
+        if (peakIndex <= 0 || peakIndex >= maxIndex) return values[peakIndex]
+        val yLeft = values[peakIndex - 1]
+        val yCenter = values[peakIndex]
+        val yRight = values[peakIndex + 1]
+        val denominator = yLeft - 2.0 * yCenter + yRight
+        if (kotlin.math.abs(denominator) < 1e-12) return yCenter
+        val delta = (0.5 * (yLeft - yRight) / denominator).coerceIn(-1.0, 1.0)
+        return (yCenter - 0.25 * (yLeft - yRight) * delta).coerceIn(-1.0, 1.0)
     }
 
     /**
