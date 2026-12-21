@@ -123,20 +123,20 @@ class MpmBenchmarkSuite {
 
         // 3. Preprocessing comparison (unwindowed vs Hann, DC offset on vs off)
         val preprocMetrics = listOf(
-            evaluateRawDualBand("dc=on hann=off", 0.93, 0.50, 4096, applyDc = true, applyHann = false),
-            evaluateRawDualBand("dc=off hann=off", 0.93, 0.50, 4096, applyDc = false, applyHann = false),
-            evaluateRawDualBand("dc=on hann=on", 0.93, 0.50, 4096, applyDc = true, applyHann = true)
+            evaluateRawDualBand("dc=on hann=off", 0.88, 0.50, 4096, applyDc = true, applyHann = false),
+            evaluateRawDualBand("dc=off hann=off", 0.88, 0.50, 4096, applyDc = false, applyHann = false),
+            evaluateRawDualBand("dc=on hann=on", 0.88, 0.50, 4096, applyDc = true, applyHann = true)
         )
         preprocMetrics.forEach { appendCsv(csv, "preprocessing", it) }
         appendMarkdownTable(md, "Preprocessing Comparison (Raw MPM)", preprocMetrics)
 
-        // 4. Per-band accuracy breakdown (raw MPM, reference params)
+        // 4. Per-band accuracy breakdown (raw MPM, tuned defaults)
         val bandMetrics = bands.map { band ->
-            val m = evaluateBand(band, cutoff = 0.93, smallCutoff = 0.50)
+            val m = evaluateBand(band, cutoff = 0.88, smallCutoff = 0.50)
             appendCsv(csv, "per_band", m)
             m
         }
-        appendMarkdownTable(md, "Per-Band Accuracy (Raw MPM, cutoff=0.93, small=0.50)", bandMetrics)
+        appendMarkdownTable(md, "Per-Band Accuracy (Raw MPM, cutoff=0.88, small=0.50)", bandMetrics)
 
         // 5. Stabilized pipeline tracking across consecutive note transitions
         val tracking = evaluateStabilizedTransitions()

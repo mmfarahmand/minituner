@@ -124,8 +124,7 @@ class TunerPipeline(
     /**
      * Detects the raw MPM candidate across both frequency bands without stabilization.
      */
-    private fun detectRawCandidate(rmsDbfs: Double): PitchCandidate {
-        val fullAvailable = fullRateRing.size.coerceAtMost(fullRateWindowSize)
+    private fun detectRawCandidate(rmsDbfs: Double, fullAvailable: Int): PitchCandidate {
         val highCandidate = if (fullAvailable >= MIN_FULL_RATE_READY) {
             fullRateRing.copyLatestInto(fullRateWindow, fullAvailable)
             highBandDetector.detect(
@@ -151,13 +150,14 @@ class TunerPipeline(
             PitchCandidate.invalid(rmsDbfs)
         }
 
-        return selectBestCandidate(lowCandidate, highCandidate, rmsDbfs)
+        return selectBestCandidate(lowCandidate, highCandidate, rmsDbfs, fullAvailable)
     }
 
     private fun selectBestCandidate(
         lowCandidate: PitchCandidate,
         highCandidate: PitchCandidate,
-        rmsDbfs: Double
+        rmsDbfs: Double,
+        fullAvailable: Int
     ): PitchCandidate {
         val lowOk = lowCandidate.isValid && lowCandidate.clarity >= signalGate.minClarity
         val highOk = highCandidate.isValid && highCandidate.clarity >= signalGate.minClarity
@@ -173,13 +173,42 @@ class TunerPipeline(
             return highCandidate
         }
 
-        // If high band locked onto a harmonic (2x, 3x, etc.) of a strong low fundamental, prefer low band.
+        // If high band looks like a harmonic multiple of lowCandidate, verify that lowCandidate
+        // is still actually present in the recent full-rate window (not a stale ghost from an
+        // earlier note sitting in the longer decimated ring buffer).
         val nearestHarmonic = Math.round(ratio).toDouble().coerceAtLeast(2.0)
-        if (abs(ratio - nearestHarmonic) < 0.06 && lowCandidate.clarity >= highCandidate.clarity - 0.08) {
-            return lowCandidate
+        if (abs(ratio - nearestHarmonic) < 0.06 && lowCandidate.clarity >= highCandidate.clarity - 0.02) {
+            val subPeriodCorr = recentCorrelationAtLag(
+                fullAvailable = fullAvailable,
+                targetFrequencyHz = lowCandidate.frequencyHz * nearestHarmonic
+            )
+            // If the recent audio is strongly periodic at the higher frequency (missing fundamental
+            // asymmetry of lowCandidate), the low-band peak is stale history.
+            if (subPeriodCorr < STALE_HARMONIC_CORR_THRESHOLD) {
+                return lowCandidate
+            }
+            return highCandidate
         }
 
         return if (highCandidate.clarity >= lowCandidate.clarity) highCandidate else lowCandidate
+    }
+
+    private fun recentCorrelationAtLag(fullAvailable: Int, targetFrequencyHz: Double): Double {
+        if (fullAvailable < 128 || targetFrequencyHz <= 0.0) return 0.0
+        val lag = Math.round(inputSampleRateHz / targetFrequencyHz).toInt()
+        if (lag < 2 || lag * 4 >= fullAvailable) return 0.0
+        val recentLen = (lag * 6).coerceAtMost(fullAvailable)
+        val start = fullAvailable - recentLen
+        val limit = recentLen - lag
+        var r = 0.0
+        var m = 0.0
+        for (i in 0 until limit) {
+            val a = fullRateWindow[start + i].toDouble()
+            val b = fullRateWindow[start + i + lag].toDouble()
+            r += a * b
+            m += a * a + b * b
+        }
+        return if (m > 1e-12) (2.0 * r / m).coerceIn(-1.0, 1.0) else 0.0
     }
 
     private fun analyzeCurrentWindow(
@@ -202,7 +231,7 @@ class TunerPipeline(
             return TuningReading.noSignal(timestampMs)
         }
 
-        val candidate = detectRawCandidate(rmsDbfs)
+        val candidate = detectRawCandidate(rmsDbfs, fullAvailable = fullRateRing.size.coerceAtMost(fullRateWindowSize))
         if (!candidate.isValid || candidate.clarity < signalGate.minClarity) {
             consecutiveValidCount = 0
             consecutiveInvalidCount++
@@ -268,5 +297,6 @@ class TunerPipeline(
         private const val MIN_FULL_RATE_READY = 512
         private const val MIN_DECIMATED_READY = 512
         private const val INVALID_RESET_THRESHOLD = 2
+        private const val STALE_HARMONIC_CORR_THRESHOLD = 0.92
     }
 }

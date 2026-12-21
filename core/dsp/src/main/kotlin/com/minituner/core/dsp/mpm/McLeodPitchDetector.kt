@@ -352,7 +352,7 @@ class McLeodPitchDetector(
     companion object {
         const val DEFAULT_MIN_FREQUENCY_HZ = 20.0
         const val DEFAULT_MAX_FREQUENCY_HZ = 5000.0
-        const val DEFAULT_PEAK_THRESHOLD = 0.93
+        const val DEFAULT_PEAK_THRESHOLD = 0.88
         const val DEFAULT_SMALL_CUTOFF = 0.50
         const val PERIODS_PER_WINDOW = 7.0
         const val FULL_RATE_REFINE_THRESHOLD_HZ = 250.0

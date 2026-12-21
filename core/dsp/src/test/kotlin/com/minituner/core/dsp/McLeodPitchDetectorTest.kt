@@ -178,7 +178,7 @@ class McLeodPitchDetectorTest {
                 sampleRateHz = sr,
                 minFrequencyHz = 120.0,
                 maxFrequencyHz = 5000.0,
-                peakSelectionThreshold = 0.93,
+                peakSelectionThreshold = 0.88,
                 smallCutoff = 0.50,
                 maxWindowSize = 2048
             )
