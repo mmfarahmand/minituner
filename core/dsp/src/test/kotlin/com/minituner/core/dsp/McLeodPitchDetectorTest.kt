@@ -169,4 +169,34 @@ class McLeodPitchDetectorTest {
         assertTrue("Tone with moderate noise should remain detectable", valid)
         assertTrue("Error with noise was ${centsError(measured, freq)} cents", centsError(measured, freq) < 2.0)
     }
+
+    @Test
+    fun highFrequencies_upTo5000Hz_fullRateMpmWithinOneCent() {
+        val highFreqs = listOf(1000.0, 1760.0, 2349.32, 3520.0, 4698.64, 5000.0)
+        for (sr in listOf(44_100.0, 48_000.0)) {
+            val detector = McLeodPitchDetector(
+                sampleRateHz = sr,
+                minFrequencyHz = 120.0,
+                maxFrequencyHz = 5000.0,
+                peakSelectionThreshold = 0.93,
+                smallCutoff = 0.50,
+                maxWindowSize = 2048
+            )
+            for (freq in highFreqs) {
+                val signal = generateSine(freq, sr, 0.15)
+                val slice = signal.copyOfRange(signal.size - 2048, signal.size)
+                val result = detector.detect(slice, 2048)
+                assertTrue("Expected valid detection for $freq Hz at $sr Hz", result.isValid)
+                val err = centsError(result.frequencyHz, freq)
+                assertTrue("Error for $freq Hz at $sr Hz was $err cents", err < 1.0)
+            }
+        }
+    }
+
+    @Test
+    fun clippingFraction_countsSaturatedSamples() {
+        val samples = floatArrayOf(0.1f, -0.5f, 0.999f, -1.0f, 0.2f)
+        val frac = com.minituner.core.dsp.preprocess.SignalMetrics.computeClippedFraction(samples)
+        assertTrue("Expected 0.4 clipped fraction, got $frac", abs(frac - 0.4) < 1e-6)
+    }
 }

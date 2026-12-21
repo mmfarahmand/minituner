@@ -67,4 +67,20 @@ class PitchStabilizerTest {
         assertEquals(330.0, settled.frequencyHz, 2.0)
         assertTrue(settled.isSettled)
     }
+
+    @Test
+    fun harmonicAnchor_releasesForSustainedTwelfthJump() {
+        val stabilizer = PitchStabilizer()
+        repeat(4) { stabilizer.process(220.0) }
+        // First two 660 Hz readings remain anchored, third sustained reading breaks free
+        stabilizer.process(660.0, isOnset = false)
+        stabilizer.process(660.0, isOnset = false)
+        repeat(6) { stabilizer.process(660.0, isOnset = false) }
+        val result = stabilizer.process(660.0, isOnset = false)
+        assertTrue(
+            "Sustained twelfth jump should settle near 660 Hz (got ${result.frequencyHz})",
+            centsDiff(result.frequencyHz, 660.0) < 15.0
+        )
+        assertTrue(result.isSettled)
+    }
 }
