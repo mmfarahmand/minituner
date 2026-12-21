@@ -216,8 +216,9 @@ class TunerViewModel(
 
     fun unlockNote() {
         val current = _mode.value
-        if (current is TunerMode.LockedNote && current.presetId != null) {
-            _mode.value = TunerMode.PresetAuto(current.presetId)
+        val presetId = (current as? TunerMode.LockedNote)?.presetId
+        if (presetId != null) {
+            _mode.value = TunerMode.PresetAuto(presetId)
         } else {
             _mode.value = TunerMode.ChromaticAuto
         }
