@@ -175,9 +175,7 @@ class PitchStabilizer(
             }
 
             if (pendingBreakawayCount >= BREAKAWAY_CONFIRMATION_COUNT) {
-                anchorFrequencyHz = null
-                pendingBreakawayLogFreq = null
-                pendingBreakawayCount = 0
+                reset()
                 return rawFrequencyHz
             }
         } else {

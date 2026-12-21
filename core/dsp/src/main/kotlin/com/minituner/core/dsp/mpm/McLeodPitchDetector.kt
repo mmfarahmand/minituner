@@ -319,14 +319,29 @@ class McLeodPitchDetector(
     }
 
     /**
-     * Parabolic interpolation around peak index [peakIndex] in [values].
-     * Returns the fractional index offset clamped to [-0.5, +0.5].
+     * Sub-sample peak lag interpolation around [peakIndex] in [values].
+     * Uses 3-point cosine interpolation for short periods (lag <= 20) to eliminate
+     * parabolic bias on discrete high-frequency lobes, falling back to parabolic
+     * interpolation for all other peaks.
      */
     private fun parabolicInterpolateLag(values: DoubleArray, peakIndex: Int, maxIndex: Int): Double {
         if (peakIndex <= 0 || peakIndex >= maxIndex) return peakIndex.toDouble()
         val yLeft = values[peakIndex - 1]
         val yCenter = values[peakIndex]
         val yRight = values[peakIndex + 1]
+        if (peakIndex <= SHORT_PERIOD_COSINE_MAX_LAG && yCenter > 1e-6) {
+            val cosArg = (yLeft + yRight) / (2.0 * yCenter)
+            if (cosArg.isFinite() && cosArg in -0.999999..0.999999) {
+                val theta = kotlin.math.acos(cosArg)
+                val sinTheta = kotlin.math.sin(theta)
+                if (theta > 1e-6 && sinTheta > 1e-6) {
+                    val delta = kotlin.math.atan((yRight - yLeft) / (2.0 * yCenter * sinTheta)) / theta
+                    if (delta.isFinite()) {
+                        return peakIndex + delta.coerceIn(-0.5, 0.5)
+                    }
+                }
+            }
+        }
         val denominator = yLeft - 2.0 * yCenter + yRight
         // Only interpolate concave-down local maxima
         if (!denominator.isFinite() || denominator >= -1e-12) return peakIndex.toDouble()
@@ -343,5 +358,6 @@ class McLeodPitchDetector(
         const val FULL_RATE_REFINE_THRESHOLD_HZ = 250.0
         private const val REFINE_RADIUS = 8
         private const val MIN_ENERGY = 1e-12
+        private const val SHORT_PERIOD_COSINE_MAX_LAG = 20
     }
 }
